@@ -17,7 +17,7 @@ Automated security audit script for Linux systems. Performs comprehensive checks
 | 5 | File Permissions | SUID/SGID binaries, world-writable files, /etc/passwd & shadow perms, unowned files |
 | 6 | Services | Enabled services, root processes, insecure services (telnet, rsh, rlogin) |
 | 7 | Cron | System crontab, user crontabs, cron directories |
-| 8 | Kernel | ASLR, SYN cookies, ICMP redirects, source routing, martian logging, exec-shield |
+| 8 | Kernel | ASLR, SYN cookies, ICMP redirects, source routing, martian logging, broadcast ICMP, SUID core dumps |
 | 9 | Logging | journald, rsyslog/syslog-ng, auditd status & rules, log file permissions |
 | 10 | Updates | Available updates (apt/dnf/yum), automatic security updates |
 
@@ -44,9 +44,24 @@ The summary shows total findings, criticals and warnings at the end.
 ## Requirements
 
 - Linux (Debian/Ubuntu, RHEL/Rocky/CentOS, Fedora)
+- Bash 4+
 - Root privileges
-- No external dependencies (pure Bash)
+- Standard tools: `awk`, `sed`, `grep`, `find`, `stat`, `getent`, `ps`, `date`
+- Used when present (checks adapt if missing): `ss` or `netstat`, `ufw`/`firewall-cmd`/`iptables`, `systemctl`, `journalctl`, `sysctl`, `sshd`, `crontab`, `auditctl`, `apt`/`dnf`/`yum`
+
+## Notes
+
+- SSH settings are read from `sshd -T` (effective configuration) when available, otherwise parsed from `/etc/ssh/sshd_config` and its `sshd_config.d/*.conf` includes.
+- `/etc/shadow` and `/etc/gshadow` permissions are accepted as `000` (RHEL/Fedora) or `600`/`640 root:shadow` (Debian/Ubuntu).
+- The missing-syslog warning is suppressed when `journald` is configured for persistent storage.
+- Installed telnet/rsh/rlogin/rexec *clients* are reported as warnings; only active *servers* are critical.
+- Filesystem scans use `find -xdev` to stay on the root filesystem.
 
 ## License
 
-MIT
+This project is licensed under the [GNU General Public License v3.0](https://www.gnu.org/licenses/gpl-3.0.html) (see the `LICENSE` file).
+
+```
+Copyright (c) 2025-2026 Fran Rudes (@Erothan-11)
+SPDX-License-Identifier: GPL-3.0-or-later
+```

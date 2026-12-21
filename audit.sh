@@ -29,33 +29,39 @@ CRITICALS=0
 usage() {
     echo "Usage: sudo $0 [--report]"
     echo "  --report    Save output to audit_report_<date>.txt"
-    exit 1
+    echo "  -h, --help  Show this help"
+    exit "${1:-0}"
 }
 
 # Parse args
-for arg in "$@"; do
-    case $arg in
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --report)
             REPORT_FILE="audit_report_$(date +%Y%m%d_%H%M%S).txt"
+            shift
             ;;
         -h|--help)
-            usage
+            usage 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage 2 >&2
             ;;
     esac
 done
 
 # Check root
 if [[ $EUID -ne 0 ]]; then
-    echo -e "${RED}[!] This script must be run as root${NC}"
+    echo -e "${RED}[!] This script must be run as root${NC}" >&2
     exit 1
 fi
 
 # --- Output helpers ---
+# Colors on screen; the report file gets plain text without ANSI codes.
 log() {
+    printf '%b\n' "$*"
     if [[ -n "$REPORT_FILE" ]]; then
-        echo -e "$@" | tee -a "$REPORT_FILE"
-    else
-        echo -e "$@"
+        printf '%b\n' "$*" | sed 's/\x1b\[[0-9;]*m//g' >> "$REPORT_FILE"
     fi
 }
 
@@ -67,8 +73,8 @@ header() {
 }
 
 ok()   { log "  ${GREEN}[OK]${NC} $1"; }
-warn() { log "  ${YELLOW}[WARN]${NC} $1"; ((WARNINGS++)); ((FINDINGS++)); }
-crit() { log "  ${RED}[CRIT]${NC} $1"; ((CRITICALS++)); ((FINDINGS++)); }
+warn() { log "  ${YELLOW}[WARN]${NC} $1"; WARNINGS=$((WARNINGS + 1)); FINDINGS=$((FINDINGS + 1)); }
+crit() { log "  ${RED}[CRIT]${NC} $1"; CRITICALS=$((CRITICALS + 1)); FINDINGS=$((FINDINGS + 1)); }
 info() { log "  ${CYAN}[INFO]${NC} $1"; }
 
 # ===================================================================
@@ -105,7 +111,9 @@ fi
 
 # Users with empty passwords
 if [[ -f /etc/shadow ]]; then
-    empty_pass=$(awk -F: '($2 == "" || $2 == "!") && $1 != "*" {print $1}' /etc/shadow 2>/dev/null | grep -v '^$' || true)
+    # Only an empty field 2 means "no password". "!", "*" or "!..." are locked.
+    empty_pass=$(awk -F: '$1 != "" && $2 == "" {print $1}' /etc/shadow 2>/dev/null | tr '\n' ' ' || true)
+    empty_pass="${empty_pass% }"
     if [[ -n "$empty_pass" ]]; then
         crit "Users with empty/no password: $empty_pass"
     else
@@ -120,8 +128,8 @@ info "Users with login shell ($login_count): $login_users"
 
 # Password aging policy
 if [[ -f /etc/login.defs ]]; then
-    max_days=$(grep -E "^PASS_MAX_DAYS" /etc/login.defs 2>/dev/null | awk '{print $2}')
-    min_days=$(grep -E "^PASS_MIN_DAYS" /etc/login.defs 2>/dev/null | awk '{print $2}')
+    max_days=$(awk '$1 == "PASS_MAX_DAYS" {print $2; exit}' /etc/login.defs 2>/dev/null || true)
+    min_days=$(awk '$1 == "PASS_MIN_DAYS" {print $2; exit}' /etc/login.defs 2>/dev/null || true)
     if [[ -n "$max_days" && "$max_days" -gt 90 ]]; then
         warn "PASS_MAX_DAYS is $max_days (recommended: <=90)"
     elif [[ -n "$max_days" ]]; then
@@ -137,7 +145,7 @@ fi
 # Sudo users
 info "Users in sudo/wheel group:"
 for group in sudo wheel; do
-    members=$(getent group "$group" 2>/dev/null | cut -d: -f4)
+    members=$(getent group "$group" 2>/dev/null | cut -d: -f4 || true)
     if [[ -n "$members" ]]; then
         info "  $group: $members"
     fi
@@ -146,9 +154,9 @@ done
 # Sudoers NOPASSWD
 if grep -rq "NOPASSWD" /etc/sudoers /etc/sudoers.d/ 2>/dev/null; then
     warn "NOPASSWD entries found in sudoers:"
-    grep -rn "NOPASSWD" /etc/sudoers /etc/sudoers.d/ 2>/dev/null | while read -r line; do
+    while read -r line; do
         info "  $line"
-    done
+    done < <(grep -rn "NOPASSWD" /etc/sudoers /etc/sudoers.d/ 2>/dev/null || true)
 else
     ok "No NOPASSWD entries in sudoers"
 fi
@@ -159,11 +167,54 @@ header "3. SSH CONFIGURATION"
 
 SSHD_CONFIG="/etc/ssh/sshd_config"
 if [[ -f "$SSHD_CONFIG" ]]; then
-    # Helper to read ssh config (handles Include directives)
+    # Effective configuration: prefer "sshd -T" (resolves Include, defaults
+    # and first-value-wins). Fall back to parsing the files in the order sshd
+    # reads them, expanding Include directives and ignoring Match blocks.
+    SSHD_EFFECTIVE=""
+    if command -v sshd &>/dev/null; then
+        SSHD_EFFECTIVE=$(sshd -T 2>/dev/null || true)
+    fi
+    if [[ -n "$SSHD_EFFECTIVE" ]]; then
+        info "SSH settings read from 'sshd -T' (effective configuration)"
+    else
+        info "SSH settings read from $SSHD_CONFIG (sshd -T not available)"
+    fi
+
+    # Print config lines in sshd read order, expanding Include directives.
+    sshd_config_lines() {
+        local file="$1" depth="${2:-0}" line kw rest pat inc
+        [[ -r "$file" && "$depth" -lt 8 ]] || return 0
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            [[ -z "$line" || "$line" == \#* ]] && continue
+            kw="${line%%[[:space:]=]*}"
+            if [[ "${kw,,}" == "match" ]]; then
+                return 0    # stop: later settings are conditional
+            fi
+            if [[ "${kw,,}" == "include" ]]; then
+                rest="${line#*[[:space:]]}"
+                for pat in $rest; do
+                    [[ "$pat" != /* ]] && pat="/etc/ssh/$pat"
+                    for inc in $pat; do
+                        sshd_config_lines "$inc" $((depth + 1))
+                    done
+                done
+                continue
+            fi
+            printf '%s\n' "$line"
+        done < "$file"
+    }
+
     ssh_param() {
-        local param="$1"
-        local val
-        val=$(grep -Ei "^\s*${param}\s+" "$SSHD_CONFIG" /etc/ssh/sshd_config.d/*.conf 2>/dev/null | tail -1 | awk '{print $2}')
+        local param="${1,,}"
+        local val=""
+        if [[ -n "$SSHD_EFFECTIVE" ]]; then
+            val=$(awk -v p="$param" 'tolower($1) == p {print $2; exit}' <<< "$SSHD_EFFECTIVE")
+        else
+            val=$(sshd_config_lines "$SSHD_CONFIG" | awk -v p="$param" '
+                { k = tolower($1); sub(/=.*/, "", k) }
+                k == p { v = $0; sub(/^[^[:space:]=]+[[:space:]=]+/, "", v); split(v, a, /[[:space:]]+/); print a[1]; exit }')
+        fi
         echo "${val:-not set}"
     }
 
@@ -171,7 +222,7 @@ if [[ -f "$SSHD_CONFIG" ]]; then
     root_login=$(ssh_param "PermitRootLogin")
     if [[ "$root_login" == "yes" ]]; then
         crit "SSH PermitRootLogin: yes"
-    elif [[ "$root_login" == "no" || "$root_login" == "prohibit-password" ]]; then
+    elif [[ "$root_login" == "no" || "$root_login" == "prohibit-password" || "$root_login" == "without-password" ]]; then
         ok "SSH PermitRootLogin: $root_login"
     else
         warn "SSH PermitRootLogin: $root_login"
@@ -228,10 +279,10 @@ fi
 
 # Authorized keys
 info "Checking authorized_keys files:"
-find /home /root -name "authorized_keys" -type f 2>/dev/null | while read -r keyfile; do
-    key_count=$(wc -l < "$keyfile" 2>/dev/null || echo 0)
-    info "  $keyfile ($key_count keys)"
-done
+while read -r keyfile; do
+    key_count=$(grep -cvE '^[[:space:]]*(#|$)' "$keyfile" 2>/dev/null || true)
+    info "  $keyfile (${key_count:-0} keys)"
+done < <(find /home /root -name "authorized_keys" -type f 2>/dev/null || true)
 
 # -------------------------------------------------------------------
 header "4. NETWORK & FIREWALL"
@@ -240,24 +291,24 @@ header "4. NETWORK & FIREWALL"
 # Listening ports
 info "Listening ports:"
 if command -v ss &>/dev/null; then
-    ss -tlnp 2>/dev/null | grep LISTEN | while read -r line; do
+    while read -r line; do
         info "  $line"
-    done
+    done < <(ss -tlnp 2>/dev/null | grep LISTEN || true)
 elif command -v netstat &>/dev/null; then
-    netstat -tlnp 2>/dev/null | grep LISTEN | while read -r line; do
+    while read -r line; do
         info "  $line"
-    done
+    done < <(netstat -tlnp 2>/dev/null | grep LISTEN || true)
 fi
 
 # Established connections (summary)
 if command -v ss &>/dev/null; then
-    estab_count=$(ss -tn state established 2>/dev/null | wc -l)
-    info "Established connections: $((estab_count - 1))"
+    estab_count=$(ss -Htn state established 2>/dev/null | wc -l || true)
+    info "Established connections: ${estab_count:-0}"
 fi
 
 # Firewall status
 if command -v ufw &>/dev/null; then
-    ufw_status=$(ufw status 2>/dev/null | head -1)
+    ufw_status=$(ufw status 2>/dev/null | sed -n '1p' || true)
     if echo "$ufw_status" | grep -q "inactive"; then
         warn "UFW firewall is inactive"
     else
@@ -274,7 +325,8 @@ fi
 
 # iptables rules count
 if command -v iptables &>/dev/null; then
-    ipt_rules=$(iptables -L -n 2>/dev/null | grep -c -v -E "^(Chain|target|$)" || echo 0)
+    ipt_rules=$(iptables -L -n 2>/dev/null | grep -c -v -E "^(Chain|target|$)" || true)
+    ipt_rules="${ipt_rules:-0}"
     if [[ "$ipt_rules" -eq 0 ]]; then
         warn "No iptables rules configured"
     else
@@ -296,24 +348,34 @@ header "5. FILE PERMISSIONS & INTEGRITY"
 
 # SUID binaries
 info "SUID binaries:"
+# find exits non-zero on unreadable paths; "|| true" keeps set -e/pipefail
+# from aborting. -xdev keeps scans on the root filesystem (no /proc, NFS...).
+suid_list=$(find / -xdev -perm -4000 -type f 2>/dev/null || true)
 suid_count=0
+suid_shown=0
 while IFS= read -r suid_file; do
-    info "  $suid_file"
-    ((suid_count++))
-done < <(find / -perm -4000 -type f 2>/dev/null | head -30)
+    [[ -z "$suid_file" ]] && continue
+    suid_count=$((suid_count + 1))
+    if [[ $suid_shown -lt 30 ]]; then
+        info "  $suid_file"
+        suid_shown=$((suid_shown + 1))
+    fi
+done <<< "$suid_list"
 info "Total SUID files found: $suid_count (showing max 30)"
 
 # SGID binaries
-sgid_count=$(find / -perm -2000 -type f 2>/dev/null | wc -l)
-info "SGID binaries: $sgid_count"
+sgid_count=$(find / -xdev -perm -2000 -type f 2>/dev/null | wc -l || true)
+info "SGID binaries: ${sgid_count:-0}"
 
 # World-writable files (excluding /proc, /sys, /dev, /tmp)
-ww_count=$(find / -path /proc -prune -o -path /sys -prune -o -path /dev -prune -o -path /tmp -prune -o -perm -0002 -type f -print 2>/dev/null | wc -l)
+ww_list=$(find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /var/tmp \) -prune -o -perm -0002 -type f -print 2>/dev/null || true)
+ww_count=0
+[[ -n "$ww_list" ]] && ww_count=$(wc -l <<< "$ww_list")
 if [[ "$ww_count" -gt 0 ]]; then
     warn "World-writable files: $ww_count"
-    find / -path /proc -prune -o -path /sys -prune -o -path /dev -prune -o -path /tmp -prune -o -perm -0002 -type f -print 2>/dev/null | head -10 | while read -r f; do
+    while read -r f; do
         info "  $f"
-    done
+    done < <(sed -n '1,10p' <<< "$ww_list")
 else
     ok "No world-writable files found"
 fi
@@ -324,7 +386,7 @@ check_perms() {
     local expected="$2"
     local desc="$3"
     if [[ -f "$file" ]]; then
-        actual=$(stat -c "%a" "$file" 2>/dev/null)
+        actual=$(stat -c "%a" "$file" 2>/dev/null || true)
         if [[ "$actual" == "$expected" ]]; then
             ok "$desc: $actual"
         else
@@ -333,16 +395,40 @@ check_perms() {
     fi
 }
 
+# shadow/gshadow: Debian uses 640 root:shadow, RHEL uses 000 root:root.
+# Accept 000, 400, 600 or 640 owned by root (group root or shadow).
+check_shadow_perms() {
+    local file="$1" desc="$2" actual owner group
+    [[ -f "$file" ]] || return 0
+    actual=$(stat -c "%a" "$file" 2>/dev/null || true)
+    owner=$(stat -c "%U" "$file" 2>/dev/null || true)
+    group=$(stat -c "%G" "$file" 2>/dev/null || true)
+    case "$actual" in
+        0|00|000|400|600|640)
+            if [[ "$owner" != "root" ]]; then
+                warn "$desc: $actual $owner:$group (owner should be root)"
+            elif [[ "$actual" == "640" && "$group" != "shadow" && "$group" != "root" ]]; then
+                warn "$desc: $actual $owner:$group (group should be shadow or root)"
+            else
+                ok "$desc: $actual $owner:$group"
+            fi
+            ;;
+        *)
+            warn "$desc: $actual $owner:$group (expected 000, 600 or 640 root:shadow)"
+            ;;
+    esac
+}
+
 check_perms /etc/passwd "644" "/etc/passwd permissions"
-check_perms /etc/shadow "640" "/etc/shadow permissions"
+check_shadow_perms /etc/shadow "/etc/shadow permissions"
 check_perms /etc/group "644" "/etc/group permissions"
-check_perms /etc/gshadow "640" "/etc/gshadow permissions"
+check_shadow_perms /etc/gshadow "/etc/gshadow permissions"
 
 # Unowned files
-unowned=$(find / -path /proc -prune -o -path /sys -prune -o -nouser -print 2>/dev/null | head -5)
+unowned=$(find / -xdev \( -path /proc -o -path /sys \) -prune -o -nouser -print 2>/dev/null || true)
 if [[ -n "$unowned" ]]; then
-    warn "Files with no owner found"
-    echo "$unowned" | while read -r f; do info "  $f"; done
+    warn "Files with no owner found: $(wc -l <<< "$unowned") (showing max 5)"
+    while read -r f; do info "  $f"; done < <(sed -n '1,5p' <<< "$unowned")
 else
     ok "No unowned files found"
 fi
@@ -354,21 +440,48 @@ header "6. SERVICES & PROCESSES"
 # Running services
 if command -v systemctl &>/dev/null; then
     info "Enabled services:"
-    systemctl list-unit-files --type=service --state=enabled --no-pager 2>/dev/null | grep enabled | while read -r svc _; do
+    while read -r svc _; do
         info "  $svc"
-    done
+    done < <(systemctl list-unit-files --type=service --state=enabled --no-pager 2>/dev/null | grep enabled || true)
 fi
 
 # Processes running as root
-root_procs=$(ps aux 2>/dev/null | awk '$1 == "root"' | wc -l)
-info "Processes running as root: $root_procs"
+root_procs=$(ps aux 2>/dev/null | awk '$1 == "root"' | wc -l || true)
+info "Processes running as root: ${root_procs:-0}"
 
-# Check for common dangerous services
-for svc in telnet rsh rlogin rexec; do
-    if command -v "$svc" &>/dev/null || systemctl is-active "$svc" &>/dev/null 2>&1; then
-        crit "Insecure service detected: $svc"
+# Insecure remote-access servers (CRIT) and clients (WARN)
+insecure_server_found=false
+for unit in telnet.socket telnetd.socket telnet rsh.socket rlogin.socket rexec.socket inetd xinetd; do
+    if command -v systemctl &>/dev/null && systemctl is-active "$unit" &>/dev/null; then
+        if [[ "$unit" == inetd || "$unit" == xinetd ]]; then
+            if grep -qsE '^[[:space:]]*(telnet|shell|login|exec)[[:space:]]' /etc/inetd.conf 2>/dev/null || \
+               grep -qsE 'disable[[:space:]]*=[[:space:]]*no' /etc/xinetd.d/{telnet,rsh,rlogin,rexec} 2>/dev/null; then
+                crit "Insecure service enabled via $unit (telnet/rsh/rlogin/rexec)"
+                insecure_server_found=true
+            fi
+        else
+            crit "Insecure service active: $unit"
+            insecure_server_found=true
+        fi
     fi
 done
+for bin in in.telnetd telnetd in.rshd in.rlogind in.rexecd; do
+    for dir in /usr/sbin /usr/bin /sbin /usr/lib/telnetlogin /usr/libexec; do
+        if [[ -x "$dir/$bin" ]]; then
+            crit "Insecure server installed: $dir/$bin"
+            insecure_server_found=true
+            break
+        fi
+    done
+done
+for client in telnet rsh rlogin rexec; do
+    if command -v "$client" &>/dev/null; then
+        warn "Insecure client installed: $client (plain-text protocol)"
+    fi
+done
+if ! $insecure_server_found; then
+    ok "No telnet/rsh/rlogin/rexec servers found"
+fi
 
 # -------------------------------------------------------------------
 header "7. SCHEDULED TASKS (CRON)"
@@ -377,9 +490,9 @@ header "7. SCHEDULED TASKS (CRON)"
 # System crontabs
 info "System crontab (/etc/crontab):"
 if [[ -f /etc/crontab ]]; then
-    grep -v '^#' /etc/crontab 2>/dev/null | grep -v '^$' | while read -r line; do
+    while read -r line; do
         info "  $line"
-    done
+    done < <(grep -vE '^[[:space:]]*(#|$)' /etc/crontab 2>/dev/null || true)
 fi
 
 # User crontabs
@@ -388,9 +501,9 @@ for user in $(cut -d: -f1 /etc/passwd); do
     crontab_content=$(crontab -u "$user" -l 2>/dev/null | grep -v '^#' | grep -v '^$' || true)
     if [[ -n "$crontab_content" ]]; then
         info "  [$user]:"
-        echo "$crontab_content" | while read -r line; do
+        while read -r line; do
             info "    $line"
-        done
+        done <<< "$crontab_content"
     fi
 done
 
@@ -421,19 +534,31 @@ check_sysctl() {
     fi
 }
 
-check_sysctl "net.ipv4.icmp_echo_ignore_all" "1" "ICMP echo ignore"
+check_sysctl "net.ipv4.icmp_echo_ignore_broadcasts" "1" "Ignore broadcast ICMP echo"
 check_sysctl "net.ipv4.conf.all.accept_redirects" "0" "Accept ICMP redirects"
 check_sysctl "net.ipv4.conf.all.send_redirects" "0" "Send ICMP redirects"
 check_sysctl "net.ipv4.conf.all.accept_source_route" "0" "Accept source route"
 check_sysctl "net.ipv4.conf.all.log_martians" "1" "Log martian packets"
 check_sysctl "net.ipv4.tcp_syncookies" "1" "TCP SYN cookies"
 check_sysctl "kernel.randomize_va_space" "2" "ASLR"
-check_sysctl "kernel.exec-shield" "1" "Exec shield"
 check_sysctl "fs.suid_dumpable" "0" "SUID core dumps"
 
 # -------------------------------------------------------------------
 header "9. LOGGING & AUDITING"
 # -------------------------------------------------------------------
+
+# journald keeps logs on disk with Storage=persistent, or with the default
+# Storage=auto when /var/log/journal exists.
+journald_persistent() {
+    local storage
+    storage=$(cat /etc/systemd/journald.conf /etc/systemd/journald.conf.d/*.conf 2>/dev/null \
+        | awk -F= '/^[[:space:]]*Storage[[:space:]]*=/ {gsub(/[[:space:]]/, "", $2); v = $2} END {print v}' || true)
+    case "${storage:-auto}" in
+        persistent) return 0 ;;
+        auto)       [[ -d /var/log/journal ]] ;;
+        *)          return 1 ;;
+    esac
+}
 
 # Syslog / rsyslog / journald
 if command -v journalctl &>/dev/null; then
@@ -443,8 +568,10 @@ if systemctl is-active rsyslog &>/dev/null 2>&1; then
     ok "rsyslog is running"
 elif systemctl is-active syslog-ng &>/dev/null 2>&1; then
     ok "syslog-ng is running"
+elif journald_persistent; then
+    ok "No syslog daemon, but journald uses persistent storage"
 else
-    warn "No syslog daemon detected"
+    warn "No syslog daemon detected and journald storage is not persistent"
 fi
 
 # Auditd
@@ -463,11 +590,13 @@ fi
 # Log file permissions
 for logfile in /var/log/auth.log /var/log/secure /var/log/syslog /var/log/messages; do
     if [[ -f "$logfile" ]]; then
-        log_perms=$(stat -c "%a" "$logfile" 2>/dev/null)
-        if [[ "$log_perms" -le 640 ]]; then
+        log_perms=$(stat -c "%a" "$logfile" 2>/dev/null || true)
+        [[ "$log_perms" =~ ^[0-7]+$ ]] || continue
+        # Octal bitmask: no owner execute, no group write/execute, no "other" access
+        if (( (8#$log_perms & 8#137) == 0 )); then
             ok "$logfile permissions: $log_perms"
         else
-            warn "$logfile permissions: $log_perms (should be <=640)"
+            warn "$logfile permissions: $log_perms (should be 640 or stricter)"
         fi
     fi
 done
@@ -478,20 +607,21 @@ header "10. UPDATES & PACKAGES"
 
 # Package manager
 if command -v apt &>/dev/null; then
-    updates=$(apt list --upgradable 2>/dev/null | grep -c upgradable || echo 0)
-    info "APT: $updates packages upgradable"
+    updates=$(apt list --upgradable 2>/dev/null | grep -c upgradable || true)
+    info "APT: ${updates:-0} packages upgradable"
 elif command -v dnf &>/dev/null; then
-    updates=$(dnf check-update --quiet 2>/dev/null | grep -c -v '^$' || echo 0)
-    info "DNF: $updates packages upgradable"
+    # dnf/yum check-update exit 100 when updates exist
+    updates=$(dnf check-update --quiet 2>/dev/null | grep -c -v '^$' || true)
+    info "DNF: ${updates:-0} packages upgradable"
 elif command -v yum &>/dev/null; then
-    updates=$(yum check-update --quiet 2>/dev/null | grep -c -v '^$' || echo 0)
-    info "YUM: $updates packages upgradable"
+    updates=$(yum check-update --quiet 2>/dev/null | grep -c -v '^$' || true)
+    info "YUM: ${updates:-0} packages upgradable"
 fi
 
 # Automatic updates
 if [[ -f /etc/apt/apt.conf.d/20auto-upgrades ]]; then
-    auto_update=$(grep -c "Unattended-Upgrade.*1" /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null || echo 0)
-    if [[ "$auto_update" -gt 0 ]]; then
+    auto_update=$(grep -c 'Unattended-Upgrade[[:space:]]*"1"' /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null || true)
+    if [[ "${auto_update:-0}" -gt 0 ]]; then
         ok "Automatic security updates: enabled"
     else
         warn "Automatic security updates: disabled"
